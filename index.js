@@ -5807,6 +5807,9 @@ const STOCK_WATCHLIST_NEWS_PUSH_HOUR = Number(
 const STOCK_WATCHLIST_NEWS_PUSH_MINUTE = Number(
   process.env.STOCK_WATCHLIST_NEWS_PUSH_MINUTE || 30
 );
+const STOCK_WATCHLIST_NEWS_PUSH_GRACE_MINUTES = Number(
+  process.env.STOCK_WATCHLIST_NEWS_PUSH_GRACE_MINUTES || 10
+);
 const STOCK_WATCHLIST_NEWS_ANNOUNCEMENT_CACHE_TTL_SECONDS = Number(
   process.env.STOCK_WATCHLIST_NEWS_ANNOUNCEMENT_CACHE_TTL_SECONDS || 15 * 60
 );
@@ -10310,6 +10313,32 @@ function getTaipeiDateParts(now = new Date()) {
   };
 }
 
+function isWithinDailyPushWindow(
+  currentHour,
+  currentMinute,
+  expectedHour,
+  expectedMinute,
+  graceMinutes = STOCK_WATCHLIST_NEWS_PUSH_GRACE_MINUTES
+) {
+  if (
+    !Number.isFinite(currentHour) ||
+    !Number.isFinite(currentMinute) ||
+    !Number.isFinite(expectedHour) ||
+    !Number.isFinite(expectedMinute)
+  ) {
+    return false;
+  }
+
+  const currentTotal = currentHour * 60 + currentMinute;
+  const expectedTotal = expectedHour * 60 + expectedMinute;
+  const safeGrace =
+    Number.isFinite(graceMinutes) && graceMinutes >= 0 ? graceMinutes : 10;
+
+  return (
+    currentTotal >= expectedTotal && currentTotal <= expectedTotal + safeGrace
+  );
+}
+
 async function pushWatchlistNewsSubscriptions(now = new Date(), options = {}) {
   const { dateKey, hour, minute } = getTaipeiDateParts(now);
   const force = options?.force === true;
@@ -10336,7 +10365,10 @@ async function pushWatchlistNewsSubscriptions(now = new Date(), options = {}) {
         ? subscription.minute
         : STOCK_WATCHLIST_NEWS_PUSH_MINUTE;
 
-    if (!force && (hour !== expectedHour || minute !== expectedMinute)) {
+    if (
+      !force &&
+      !isWithinDailyPushWindow(hour, minute, expectedHour, expectedMinute)
+    ) {
       skipped += 1;
       continue;
     }
