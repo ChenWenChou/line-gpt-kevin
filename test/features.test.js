@@ -53,6 +53,9 @@ test('Fugle uses the last execution, never a trial quote',async t=>{
   const q={symbol:'2330',previousClose:10,lastPrice:20,lastTrade:{price:11,time:Date.now()*1000}};
   t.mock.method(globalThis,'fetch',async()=>({ok:true,json:async()=>q}));
   assert.equal((await fugle({code:'2330'},180)).price,11);
+  q.lastTrade.time = (Date.now()-3600000)*1000;
+  assert.equal(await fugle({code:'2330'},180),null);
+  q.lastTrade.time = Date.now()*1000;
   q.isTrial=true;
   assert.equal(await fugle({code:'2330'},180),null);
 });

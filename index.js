@@ -12320,6 +12320,13 @@ app.get("/api/check-earthquake", async (req, res) => {
   }
 });
 
+let fugleDeploymentCheck = null;
+try {
+  fugleDeploymentCheck = JSON.parse(
+    fs.readFileSync(path.join(process.cwd(), "fugle-check.json"), "utf8")
+  );
+} catch { console.warn("Fugle deployment check unavailable"); }
+
 app.get("/api/health", async (req, res) => {
   let redisReady = false;
   try {
@@ -12336,7 +12343,11 @@ app.get("/api/health", async (req, res) => {
     timezone: "Asia/Taipei",
     uptimeSeconds: Math.round(process.uptime()),
     revision: process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 8),
-    marketData: { fugle: Boolean(process.env.FUGLE_API_KEY), finmind: process.env.FINMIND_ENABLED !== "false" },
+    marketData: {
+      fugle: Boolean(process.env.FUGLE_API_KEY),
+      fugleDeploymentCheck,
+      finmind: process.env.FINMIND_ENABLED !== "false",
+    },
     services: {
       redis: {
         configured: Boolean(REDIS_URL),
