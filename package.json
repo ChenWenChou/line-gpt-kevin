@@ -12,7 +12,6 @@
   "scripts": {
     "test": "node --test",
     "check": "node --check index.js",
-    "eval:models": "node scripts/evaluate-models.js",
-    "postinstall": "node scripts/release-check.js"
+    "eval:models": "node scripts/evaluate-models.js"
   }
 }

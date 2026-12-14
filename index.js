@@ -573,6 +573,17 @@ let AI_RATES = {};
 try { AI_RATES = JSON.parse(process.env.AI_TOKEN_RATES_JSON || "{}"); }
 catch { console.warn("AI_TOKEN_RATES_JSON invalid; cost estimates disabled"); }
 async function createChatCompletion(params) {
+  try {
+    const result = await requestCompletion(params);
+    if (result.choices?.[0]?.message?.content?.trim()) return result;
+    throw new Error("Empty completion");
+  } catch (err) {
+    if (params.model === AI_MODELS.fallback || !["chat", "weather-intent"].includes(params.task)) throw err;
+    return requestCompletion({...params,model:AI_MODELS.fallback});
+  }
+}
+
+async function requestCompletion(params) {
   const startedAt = Date.now();
   const { task = "content", ...request } = params;
   let usage, error;
@@ -3360,7 +3371,7 @@ function resolveTaiwanDistrict(text = "", contextCountyName = "") {
     }
 
     const matched = TW_DISTRICT_ALIAS_MAP[key];
-    if (!matched) continue;
+    if (!matched || (explicitCounty && matched.countyName !== explicitCounty)) continue;
     return {
       input: key,
       displayName: matched.displayName,
@@ -10132,7 +10143,7 @@ async function getGeneralAssistantReply(userText, conversationId = null) {
   }
 
   const reply = await createChatCompletion({
-    model: AI_MODELS.fallback,
+    model: AI_MODELS.simple,
     task: "chat",
     messages: [
       { role: "system", content: systemPrompt },
@@ -11588,6 +11599,7 @@ app.get("/api/stock-kline.svg", async (req, res) => {
       points: history.points,
     });
 
+    res.setHeader("X-Market-Source", history.source || "Yahoo");
     res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
     res.setHeader("Cache-Control", "no-store");
     res.status(200).send(svg);
@@ -12308,10 +12320,6 @@ app.get("/api/check-earthquake", async (req, res) => {
   }
 });
 
-app.get("/api/release-check", (req,res) => {
-  try { return res.json(JSON.parse(fs.readFileSync(path.join(process.cwd(),"release-check.json"),"utf8"))); }
-  catch { return res.sendStatus(404); }
-});
 app.get("/api/health", async (req, res) => {
   let redisReady = false;
   try {
@@ -12340,6 +12348,7 @@ app.get("/api/health", async (req, res) => {
       },
       openai: {
         configured: Boolean(process.env.OPENAI_API_KEY),
+        chatModel: AI_MODELS.simple, intentModel: AI_MODELS.intent,
       },
       openclaw: {
         configured: Boolean(OPENCLAW_CHAT_URL),

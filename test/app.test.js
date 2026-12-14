@@ -49,3 +49,18 @@ test('health inspection shows missing executions as unknown, not successful', as
   assert.equal(res.body.jobs['run-reminders'], null);
   assert.equal(res.body.jobs['push-watchlist-news'], null);
 });
+
+test('Taiwan location parsing distinguishes counties from same-name districts', async () => {
+  const {parseWeatherRequest} = await import('../index.js');
+  assert.equal(parseWeatherRequest('桃園明天天氣').resolvedLocation.districtName, null);
+  assert.equal(parseWeatherRequest('桃園中壢現在天氣').resolvedLocation.districtName, '中壢區');
+  assert.equal(parseWeatherRequest('新北板橋明天天氣').resolvedLocation.countyName, '新北市');
+});
+
+test('a forecast starting after midnight still matches tomorrow', async t => {
+  const {pickForecastSlotsByIntent} = await import('../index.js');
+  t.mock.method(Date,'now',()=>Date.parse('2026-12-14T23:00:00+08:00'));
+  const rows=[15,16].map(day=>({dt:Date.parse('2026-12-'+day+'T02:00:00+08:00')/1000}));
+  assert.deepEqual(pickForecastSlotsByIntent(rows,28800,'tomorrow').slots,[rows[0]]);
+  assert.deepEqual(pickForecastSlotsByIntent(rows,28800,'tonight').slots,[]);
+});

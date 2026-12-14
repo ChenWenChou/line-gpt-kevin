@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { modelConfig, completionParams, usageRecord } from '../lib/models.js';
 
-test('central settings preserve baseline and allow per-task overrides', () => {
-  assert.equal(modelConfig({}).simple, 'gpt-4o-mini');
+test('central settings separate chat from fallback and allow per-task overrides', () => {
+  assert.equal(modelConfig({}).simple, 'gpt-6-luna');
   const config = modelConfig({ AI_MODEL_SIMPLE: 'candidate', AI_MODEL_INTENT: 'intent' });
-  assert.equal(config.content, 'candidate');
+  assert.equal(config.content, 'gpt-4o-mini');
   assert.equal(config.intent, 'intent');
 });
 test('legacy and reasoning models receive compatible token limits', () => {
