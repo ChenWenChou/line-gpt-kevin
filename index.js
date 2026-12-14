@@ -1,3 +1,8 @@
+import { luckyReply } from "./lib/lucky.js";
+import { cwaWeather } from "./lib/weather.js";
+import { fugle, finmind } from "./lib/market.js";
+import { freshSnapshot, mapLimit, rotatingBatch, fetchJson, createSingleFlight, deliverOnce, RELEASE_LOCK_SCRIPT, positiveNumber } from "./lib/reliability.js";
+import { modelConfig, completionParams, usageRecord } from "./lib/models.js";
 import express from "express";
 import line from "@line/bot-sdk";
 import OpenAI from "openai";
@@ -563,14 +568,36 @@ const openai = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
 });
 
+const AI_MODELS = modelConfig();
+let AI_RATES = {};
+try { AI_RATES = JSON.parse(process.env.AI_TOKEN_RATES_JSON || "{}"); }
+catch { console.warn("AI_TOKEN_RATES_JSON invalid; cost estimates disabled"); }
+async function createChatCompletion(params) {
+  const startedAt = Date.now();
+  const { task = "content", ...request } = params;
+  let usage, error;
+  try {
+    const result = await openai.chat.completions.create(completionParams(request, AI_MODELS.maxOutput), {
+      timeout: positiveNumber(process.env.AI_TIMEOUT_MS, 20000), maxRetries: 0,
+    });
+    usage = result.usage;
+    return result;
+  } catch (err) { error = err; throw err; }
+  finally { console.log("ai_usage", usageRecord({ provider: "openai", model: request.model, task, startedAt, usage, error, rates: AI_RATES })); }
+}
+const STOCK_MAX_QUOTE_AGE_SECONDS = positiveNumber(process.env.STOCK_MAX_QUOTE_AGE_SECONDS, 180);
+const sharedSnapshots = createSingleFlight(15000);
+const sharedDailyQuotes = createSingleFlight(15000);
+const STOCK_CLOSED_DATES = new Set((process.env.STOCK_CLOSED_DATES || "").split(",").map(x => x.trim()));
+
 const OPENCLAW_CHAT_URL = process.env.OPENCLAW_CHAT_URL;
 const OPENCLAW_API_KEY = process.env.OPENCLAW_API_KEY;
 const OPENCLAW_MODEL_SIMPLE =
-  process.env.OPENCLAW_MODEL_SIMPLE || "openai/gpt-4o-mini";
+  process.env.OPENCLAW_MODEL_SIMPLE || `openai/${AI_MODELS.simple}`;
 const OPENCLAW_MODEL_COMPLEX =
   process.env.OPENCLAW_MODEL_COMPLEX ||
   process.env.OPENCLAW_MODEL ||
-  "openai/gpt-5-mini";
+  `openai/${AI_MODELS.complex}`;
 const OPENCLAW_ROUTE_ENABLED = !/^(0|false|no)$/i.test(
   process.env.OPENCLAW_ROUTE_ENABLED || "true"
 );
@@ -1703,6 +1730,7 @@ async function buildWatchlistSummaryText(
       : 8;
   const targets = watchlist.slice(0, replyLimit);
   const lines = ["📌 自選股摘要"];
+  const recentTradingSnapshots = await getRecentTradingDaySnapshots(21);
 
   for (let index = 0; index < targets.length; index += 1) {
     const item = targets[index];
@@ -1717,7 +1745,7 @@ async function buildWatchlistSummaryText(
       }
 
       const quote = result.quote;
-      const baseInsight = await buildSingleStockInsight(stock);
+      const baseInsight = await buildSingleStockInsight(stock, recentTradingSnapshots);
       const insight = adjustSingleStockInsightForIntraday(
         baseInsight,
         quote,
@@ -2936,9 +2964,8 @@ async function processDailyUmbrellaReminder(payload, itemKey) {
       throw new Error("weather lookup unavailable");
     }
 
-    const rainPercent = Number.isFinite(result?.data?.rainPercent)
-      ? result.data.rainPercent
-      : 0;
+    const rainPercent = result.data.rainPercent;
+    if (!Number.isFinite(rainPercent)) throw new Error("missing rain probability");
     const threshold = Number.isFinite(payload?.rainThreshold)
       ? payload.rainThreshold
       : 30;
@@ -3261,6 +3288,7 @@ function resolveTaiwanDistrict(text = "", contextCountyName = "") {
 
   for (const key of TW_DISTRICT_ALIAS_KEYS) {
     if (!input.includes(key)) continue;
+    if (explicitCounty && explicitCounty.startsWith(key) && !input.replace(key, "").includes(key)) continue;
 
     if (AMBIGUOUS_DISTRICT_ALIASES.has(key)) {
       const candidates = AMBIGUOUS_DISTRICT_CANDIDATES[key] || [];
@@ -3447,10 +3475,10 @@ function pickForecastSlotsByIntent(list, offsetSec = 0, timeIntent = "today") {
   }
 
   if (timeIntent === "soon") {
-    return { slots: items.slice(0, 3), label: WEATHER_TIME_LABEL.soon };
+    return { slots: items.filter(x=>x.dt*1000 >= Date.now() && x.dt*1000 <= Date.now()+10800000), label: WEATHER_TIME_LABEL.soon };
   }
 
-  const baseDateStr = getLocalDateString(items[0].dt, offsetSec);
+  const baseDateStr = getLocalDateString(Date.now()/1000, offsetSec);
   const targetDateOffset =
     timeIntent === "tomorrow" ||
     timeIntent === "tomorrow_morning" ||
@@ -3474,9 +3502,7 @@ function pickForecastSlotsByIntent(list, offsetSec = 0, timeIntent = "today") {
     slots = filterSlotsByHourRange(sameDaySlots, offsetSec, 14, 17);
   }
 
-  if (!slots.length) {
-    slots = sameDaySlots.length ? sameDaySlots : items.slice(0, 3);
-  }
+
 
   return {
     slots,
@@ -3545,6 +3571,7 @@ function buildForecastSummaryFromSlots(slots = []) {
 function buildUmbrellaAdvice(summary, timeIntent = "today") {
   const pop = Number.isFinite(summary?.maxPop) ? summary.maxPop : 0;
   const weatherText = String(summary?.weatherText || "");
+  if (!Number.isFinite(summary?.maxPop)) return /雨/.test(weatherText) ? {level:"yes",text:"有降雨現象，建議帶傘。"} : {level:"unknown",text:"缺少降雨預報，無法判斷是否需要帶傘。"};
   const isStormLike = /雷|陣雨|大雨|暴雨/.test(weatherText);
 
   if (pop >= 50 || (isStormLike && pop >= 30)) {
@@ -3619,7 +3646,7 @@ function buildWeatherDecision(summary, request) {
   else if (feelsMax >= 18) tempTone = "微涼";
   else tempTone = "偏冷";
 
-  const rainPhrase =
+  const rainPhrase = !Number.isFinite(summary?.maxPop) ? "降雨機率未提供" :
     request?.timeIntent === "now"
       ? pop >= 50
         ? "短時間內有明顯降雨機會"
@@ -3662,7 +3689,7 @@ function formatWeatherReplyV2(request, summary, decision, meta = {}) {
   const locationLabel = meta.displayLocation || request?.locationText || "這裡";
   const timeLabel =
     meta.timeLabel || WEATHER_TIME_LABEL[request?.timeIntent] || "今天";
-  const isCurrent = meta.mode === "current" || request?.timeIntent === "now";
+  const isCurrent = meta.mode === "current";
   const currentTemp =
     Number.isFinite(meta.currentTemp) ? meta.currentTemp : summary?.currentTemp;
   const tempRange =
@@ -3705,7 +3732,7 @@ function formatWeatherReplyV2(request, summary, decision, meta = {}) {
     isCurrent
       ? `目前氣溫：約 ${tempRange}`
       : `氣溫：約 ${tempRange}`,
-    isCurrent ? `短時降雨機率：${popText}` : `降雨機率：${popText}`,
+    isCurrent ? `未來 3 小時最高降雨機率：${popText}` : `降雨機率：${popText}`,
     `建議：${decision.umbrellaAdvice.replace(/。$/, "")}`,
     decision.clothingAdvice,
     decision.comfortNote,
@@ -4064,96 +4091,6 @@ async function pushLineTextToKnownTargets(text) {
   };
 }
 
-async function fetchCwa36HourForecast(locationName) {
-  if (!CWA_API_KEY || !locationName) return null;
-
-  const url = `https://opendata.cwa.gov.tw/api/v1/rest/datastore/F-C0032-001?Authorization=${encodeURIComponent(
-    CWA_API_KEY
-  )}&format=JSON&locationName=${encodeURIComponent(locationName)}`;
-  const res = await fetch(url, { headers: getCwaHeaders() });
-  if (!res.ok) return null;
-  const json = await res.json();
-  return json;
-}
-
-function getCwaForecastElementMap(locationData) {
-  const elements = Array.isArray(locationData?.weatherElement)
-    ? locationData.weatherElement
-    : [];
-  const map = {};
-
-  for (const element of elements) {
-    const name = String(element?.elementName || "");
-    if (!name) continue;
-    map[name] = Array.isArray(element?.time) ? element.time : [];
-  }
-
-  return map;
-}
-
-function buildSummaryFromCwaForecast(locationData, timeIntent = "today") {
-  const elementMap = getCwaForecastElementMap(locationData);
-  const wxTimes = elementMap.Wx || [];
-  const popTimes = elementMap.PoP || [];
-  const minTTimes = elementMap.MinT || [];
-  const maxTTimes = elementMap.MaxT || [];
-  const ciTimes = elementMap.CI || [];
-
-  if (!wxTimes.length && !minTTimes.length && !maxTTimes.length) return null;
-
-  const selectIndices = (() => {
-    if (timeIntent === "tonight" || timeIntent === "evening") return [1];
-    if (timeIntent === "tomorrow" || timeIntent === "tomorrow_morning")
-      return [2];
-    if (timeIntent === "tomorrow_evening") return [2];
-    if (timeIntent === "afternoon") return [0];
-    return [0];
-  })();
-
-  const getValue = (times, index) => {
-    const item = times[index];
-    const params = Array.isArray(item?.parameter) ? item.parameter : [];
-    const value =
-      params[0]?.parameterValue ??
-      params[0]?.parameterName ??
-      item?.parameter?.parameterName ??
-      null;
-    return value;
-  };
-
-  const weatherTexts = selectIndices
-    .map((index) => getValue(wxTimes, index))
-    .filter(Boolean)
-    .map(String);
-  const pops = selectIndices
-    .map((index) => Number(getValue(popTimes, index)))
-    .filter(Number.isFinite);
-  const mins = selectIndices
-    .map((index) => Number(getValue(minTTimes, index)))
-    .filter(Number.isFinite);
-  const maxs = selectIndices
-    .map((index) => Number(getValue(maxTTimes, index)))
-    .filter(Number.isFinite);
-  const ciTexts = selectIndices
-    .map((index) => getValue(ciTimes, index))
-    .filter(Boolean)
-    .map(String);
-
-  return {
-    mode: "forecast",
-    source: "cwa",
-    tempMin: mins.length ? Math.min(...mins) : null,
-    tempMax: maxs.length ? Math.max(...maxs) : null,
-    feelsMin: mins.length ? Math.min(...mins) : null,
-    feelsMax: maxs.length ? Math.max(...maxs) : null,
-    humidityAvg: null,
-    maxPop: pops.length ? Math.max(...pops) : null,
-    weatherText: weatherTexts[0] || ciTexts[0] || "未知",
-    windSpeedAvg: null,
-    comfortText: ciTexts[0] || "",
-  };
-}
-
 function estimateApparentTemperature(tempC, humidityPct, windMps = 0) {
   if (
     !Number.isFinite(tempC) ||
@@ -4176,112 +4113,6 @@ function estimateApparentTemperature(tempC, humidityPct, windMps = 0) {
 function shouldShowFeelsLike(tempValue, feelsValue) {
   if (!Number.isFinite(tempValue) || !Number.isFinite(feelsValue)) return false;
   return Math.abs(feelsValue - tempValue) >= 0.5;
-}
-
-async function fetchCwaCurrentObservation(locationText, resolvedLocation = null) {
-  if (!CWA_API_KEY || !locationText) return null;
-
-  const url = `https://opendata.cwa.gov.tw/api/v1/rest/datastore/O-A0003-001?Authorization=${encodeURIComponent(
-    CWA_API_KEY
-  )}&format=JSON`;
-  const res = await fetch(url, { headers: getCwaHeaders() });
-  if (!res.ok) return null;
-  const json = await res.json();
-  const records = json?.records || {};
-  const stations = Array.isArray(records?.Station)
-    ? records.Station
-    : Array.isArray(records?.station)
-    ? records.station
-    : Array.isArray(records?.locations?.[0]?.station)
-    ? records.locations[0].station
-    : [];
-  if (!stations.length) return null;
-
-  const variants = getCwaLocationVariants(
-    resolvedLocation?.countyName || locationText
-  );
-  const districtVariants = resolvedLocation?.districtName
-    ? [resolvedLocation.districtName, String(resolvedLocation.input || "")]
-        .filter(Boolean)
-        .map((text) => text.replace(/[區鎮鄉市]$/g, ""))
-    : [];
-  const scored = stations
-    .map((station) => {
-      const geo = station?.GeoInfo || station?.geoInfo || {};
-      const county = String(geo?.CountyName || geo?.countyName || "").trim();
-      const town = String(geo?.TownName || geo?.townName || "").trim();
-      const stationName = String(
-        station?.StationName || station?.stationName || ""
-      ).trim();
-      let score = 0;
-
-      if (variants.some((v) => county.includes(v) || v.includes(county))) score += 4;
-      if (variants.some((v) => town.includes(v) || v.includes(town))) score += 3;
-      if (
-        districtVariants.some((v) =>
-          v ? town.replace(/[區鎮鄉市]$/g, "").includes(v) : false
-        )
-      ) {
-        score += 5;
-      }
-      if (variants.some((v) => stationName.includes(v) || v.includes(stationName))) {
-        score += 2;
-      }
-
-      return { station, score };
-    })
-    .filter((item) => item.score > 0)
-    .sort((a, b) => b.score - a.score);
-
-  const selected = scored[0]?.station || null;
-  if (!selected) return null;
-
-  const obs = selected?.WeatherElement || selected?.weatherElement || {};
-  const relativeHumidity = Number(
-    obs?.RelativeHumidity ?? obs?.HUMD ?? obs?.relativeHumidity
-  );
-  const humidity =
-    Number.isFinite(relativeHumidity) && relativeHumidity <= 1
-      ? Math.round(relativeHumidity * 100)
-      : Number.isFinite(relativeHumidity)
-      ? Math.round(relativeHumidity)
-      : null;
-  const airTemp = Number(
-    obs?.AirTemperature ?? obs?.TEMP ?? obs?.airTemperature
-  );
-  const windSpeed = Number(obs?.WindSpeed ?? obs?.WDSD ?? obs?.windSpeed);
-  const precipitation = Number(
-    obs?.Now?.Precipitation ??
-      obs?.Precipitation ??
-      obs?.RAIN ??
-      obs?.precipitation
-  );
-  const weatherText = String(
-    obs?.Weather || obs?.WeatherDescription || obs?.weather || "未知"
-  ).trim();
-  const apparentTemp = estimateApparentTemperature(airTemp, humidity, windSpeed);
-  const resolvedFeels = Number.isFinite(apparentTemp) ? apparentTemp : airTemp;
-  const showFeels = shouldShowFeelsLike(airTemp, resolvedFeels);
-
-  return {
-    mode: "current",
-    source: "cwa",
-    tempMin: Number.isFinite(airTemp) ? airTemp : null,
-    tempMax: Number.isFinite(airTemp) ? airTemp : null,
-    feelsMin: Number.isFinite(resolvedFeels) ? resolvedFeels : null,
-    feelsMax: Number.isFinite(resolvedFeels) ? resolvedFeels : null,
-    humidityAvg: humidity,
-    maxPop:
-      Number.isFinite(precipitation) && precipitation > 0
-        ? Math.min(100, Math.round(precipitation * 10))
-        : 0,
-    weatherText: weatherText || "未知",
-    windSpeedAvg: Number.isFinite(windSpeed) ? windSpeed : null,
-    currentTemp: Number.isFinite(airTemp) ? airTemp : null,
-    showFeels,
-    observationStation:
-      selected?.StationName || selected?.stationName || locationText,
-  };
 }
 
 function buildWeatherFlex({
@@ -4308,10 +4139,8 @@ function buildWeatherFlex({
     mode === "current"
       ? `🌡 ${currentValue}°C${feelsSuffix}`
       : `🌡 ${minTemp}°C ～ ${maxTemp}°C${feelsSuffix}`;
-  const rainText =
-    mode === "current"
-      ? `☔ ${rainLabel || `短時降雨機率 ${rainPercent}%`}`
-      : `☔ 降雨機率 ${rainPercent}%`;
+  const rainText = !Number.isFinite(rainPercent) ? "降雨機率未提供"
+    : mode === "current" ? "☔ " + rainLabel : "☔ 時段最高降雨機率 " + rainPercent + "%";
   const detailContents = [
     {
       type: "text",
@@ -4328,7 +4157,7 @@ function buildWeatherFlex({
 
   detailContents.push({
     type: "text",
-    text: rainText,
+    text: rainText, wrap: true,
   });
   return {
     type: "flex",
@@ -4352,13 +4181,13 @@ function buildWeatherFlex({
         contents: [
           {
             type: "text",
-            text: `🌦 ${city}｜${whenLabel}天氣`,
+            text: `🌦 ${city}｜${whenLabel}天氣`, wrap: true,
             weight: "bold",
             size: "lg",
           },
           {
             type: "text",
-            text: desc,
+            text: desc, wrap: true,
             size: "md",
             color: "#666666",
           },
@@ -4518,7 +4347,7 @@ async function getWeatherAndOutfit({
   try {
     const parsedRequest = rawText ? parseWeatherRequest(rawText) : null;
     const resolvedTaiwanLocation =
-      resolvedLocation || parsedRequest?.resolvedLocation || null;
+      resolvedLocation || parsedRequest?.resolvedLocation || resolveTaiwanWeatherLocation(address || city);
     const resolvedTimeIntent =
       timeIntent ||
       parsedRequest?.timeIntent ||
@@ -4540,11 +4369,12 @@ async function getWeatherAndOutfit({
     let resolvedLat = lat;
     let resolvedLon = lon;
 
-    const isTW = isTaiwanLocation(requestedLocation);
+    const isTW = !!resolvedTaiwanLocation || isTaiwanLocation(requestedLocation);
     const cwaLocationName =
       resolvedTaiwanLocation?.cwaLocationName ||
       normalizeCwaLocationName(requestedLocation);
     const cwaSupportsIntent = [
+      "day_after",
       "now",
       "soon",
       "today",
@@ -4564,42 +4394,15 @@ async function getWeatherAndOutfit({
       resolvedCity = island.name;
     }
 
-    if (!resolvedLat || !resolvedLon) {
-      const geo = await geocodeCity(
-        resolvedTaiwanLocation?.countyName || requestedLocation,
-        apiKey
-      );
-      if (!geo) {
-        // 無法 geocode，改用城市名稱直接查 forecast（預設國家為台灣）
-        resolvedCity = requestedLocation;
-      } else {
-        resolvedLat = geo.lat;
-        resolvedLon = geo.lon;
-        resolvedCity = geo.name;
-      }
-    }
-
     if (isTW && CWA_API_KEY && cwaSupportsIntent) {
-      const cwaSummary =
-        resolvedTimeIntent === "now" || resolvedTimeIntent === "soon"
-          ? await fetchCwaCurrentObservation(
-              cwaLocationName,
-              resolvedTaiwanLocation
-            )
-          : await (async () => {
-              const forecastJson = await fetchCwa36HourForecast(cwaLocationName);
-              const locationData = forecastJson?.records?.location?.[0];
-              return locationData
-                ? buildSummaryFromCwaForecast(locationData, resolvedTimeIntent)
-                : null;
-            })();
-
+      const cwaSummary = await cwaWeather(CWA_API_KEY, cwaLocationName,
+        resolvedTaiwanLocation?.districtName, resolvedTimeIntent, lat, lon);
       if (cwaSummary) {
-        const locationLabel = address
-          ? `${address}（座標）`
-          : resolvedTaiwanLocation?.matchedLevel === "district"
-          ? `${resolvedTaiwanLocation.displayName}（${resolvedTaiwanLocation.countyName}）`
-          : cwaLocationName || resolvedCity || requestedLocation || "未命名地點";
+        const locationLabel = cwaSummary.area;
+        if (cwaSummary.mode === "current") {
+          const feels = estimateApparentTemperature(cwaSummary.currentTemp,cwaSummary.humidityAvg,cwaSummary.windSpeedAvg);
+          if (Number.isFinite(feels)) cwaSummary.feelsMin = cwaSummary.feelsMax = feels;
+        }
         const request = {
           rawText,
           locationText: locationLabel,
@@ -4607,7 +4410,7 @@ async function getWeatherAndOutfit({
           queryType: resolvedQueryType,
         };
         const decision = buildWeatherDecision(cwaSummary, request);
-        const label =
+        const label = cwaSummary.forecastOnly ? "未來 3 小時預報" :
           resolvedTimeIntent === "now"
             ? WEATHER_TIME_LABEL.now
             : WEATHER_TIME_LABEL[resolvedTimeIntent] || WEATHER_TIME_LABEL.today;
@@ -4633,18 +4436,18 @@ async function getWeatherAndOutfit({
         const humidity =
           cwaSummary.humidityAvg != null ? Math.round(cwaSummary.humidityAvg) : null;
         const rainPercent =
-          cwaSummary.maxPop != null ? cwaSummary.maxPop : 0;
+          cwaSummary.maxPop;
         const outfitText = [decision.clothingAdvice, decision.umbrellaAdvice]
           .filter(Boolean)
           .join("\n");
 
         return {
-          text: weatherText,
+          text: weatherText + "\n" + cwaSummary.detail,
           preferTextOnly: resolvedQueryType !== "weather",
           data: {
             city: locationLabel,
             whenLabel: label,
-            desc: cwaSummary.weatherText,
+            desc: cwaSummary.weatherText + "\n" + cwaSummary.detail,
             minTemp: safeCurrent || safeMin,
             maxTemp: safeCurrent || safeMax,
             feels: safeFeels,
@@ -4659,10 +4462,26 @@ async function getWeatherAndOutfit({
                 : shouldShowFeelsLike(cwaSummary.currentTemp, cwaSummary.feelsMax),
             rainLabel:
               cwaSummary.mode === "current"
-                ? `短時降雨機率 ${rainPercent}%`
+                ? `未來 3 小時最高降雨機率 ${rainPercent}%`
                 : null,
           },
         };
+      }
+    }
+
+    if (!apiKey) return "目前沒有符合這個地點與時段的氣象資料。";
+    if (!resolvedLat || !resolvedLon) {
+      const geo = await geocodeCity(
+        resolvedTaiwanLocation?.countyName || requestedLocation,
+        apiKey
+      );
+      if (!geo) {
+        // 無法 geocode，改用城市名稱直接查 forecast（預設國家為台灣）
+        resolvedCity = requestedLocation;
+      } else {
+        resolvedLat = geo.lat;
+        resolvedLon = geo.lon;
+        resolvedCity = geo.name;
       }
     }
 
@@ -4687,7 +4506,7 @@ async function getWeatherAndOutfit({
       return "暫時查不到天氣資料，請稍後再試。";
     }
 
-    const { slots, label } = pickForecastSlotsByIntent(
+    const { slots, label: selectedLabel } = pickForecastSlotsByIntent(
       forecastList,
       offsetSec,
       resolvedTimeIntent
@@ -4696,11 +4515,12 @@ async function getWeatherAndOutfit({
       return "暫時查不到這個時間點的天氣，等等再試一次。";
     }
 
+    const label = resolvedTimeIntent === "now" ? "最近預報 " + new Date((slots[0].dt+offsetSec)*1000).toISOString().slice(5,16).replace("T"," ") : selectedLabel;
     const summary = buildForecastSummaryFromSlots(slots);
     const locationLabel = address
       ? `${address}（座標）`
       : resolvedTaiwanLocation?.matchedLevel === "district"
-      ? `${resolvedTaiwanLocation.displayName}（${resolvedTaiwanLocation.countyName}）`
+      ? `${resolvedTaiwanLocation.countyName}（縣市預報）`
       : resolvedCity || requestedLocation || "未命名地點";
     const request = {
       rawText,
@@ -4727,7 +4547,7 @@ async function getWeatherAndOutfit({
         : "--";
     const humidity =
       summary.humidityAvg != null ? Math.round(summary.humidityAvg) : null;
-    const rainPercent = summary.maxPop != null ? summary.maxPop : 0;
+    const rainPercent = summary.maxPop;
     const outfitText = [decision.clothingAdvice, decision.umbrellaAdvice]
       .filter(Boolean)
       .join("\n");
@@ -4749,12 +4569,12 @@ async function getWeatherAndOutfit({
         whenLabel: label,
         desc: summary.weatherText,
         minTemp: resolvedTimeIntent === "now" ? safeCurrent || safeMin : safeMin,
-        maxTemp: resolvedTimeIntent === "now" ? null : safeMax,
+        maxTemp: safeMax,
         feels: safeFeels,
         humidity,
         rainPercent,
         outfitText,
-        mode: resolvedTimeIntent === "now" ? "current" : summary.mode,
+        mode: "forecast",
         currentTemp: resolvedTimeIntent === "now" ? safeCurrent || safeMin : null,
         showFeels,
       },
@@ -4856,8 +4676,9 @@ async function explainLotPlain(poem) {
   try {
     const text = poem.join(" ");
 
-    const res = await openai.chat.completions.create({
-      model: "gpt-4o-mini",
+    const res = await createChatCompletion({
+      model: AI_MODELS.content,
+      task: "lot-explanation",
       messages: [
         {
           role: "system",
@@ -5118,8 +4939,9 @@ async function fetchExternalHoroscope(signEn, when) {
 }
 
 async function localizeExternalHoroscope({ signZh, whenLabel, raw }) {
-  const res = await openai.chat.completions.create({
-    model: "gpt-4o-mini",
+  const res = await createChatCompletion({
+    model: AI_MODELS.content,
+    task: "horoscope-localization",
     response_format: { type: "json_object" },
     messages: [
       {
@@ -5187,8 +5009,9 @@ ${JSON.stringify(raw)}
 }
 
 async function buildFallbackHoroscope(signZh, whenLabel) {
-  const res = await openai.chat.completions.create({
-    model: "gpt-4o-mini",
+  const res = await createChatCompletion({
+    model: AI_MODELS.content,
+    task: "horoscope-fallback",
     response_format: { type: "json_object" },
     messages: [
       {
@@ -5700,8 +5523,9 @@ async function estimateFoodCalorie(food) {
     console.warn("USDA calorie lookup failed:", err?.message || err);
   }
 
-  const res = await openai.chat.completions.create({
-    model: "gpt-4o-mini",
+  const res = await createChatCompletion({
+    model: AI_MODELS.content,
+    task: "food-calorie",
     response_format: { type: "json_object" },
     messages: [
       {
@@ -5828,7 +5652,7 @@ const STOCK_INTRADAY_COLLECT_LIMIT = Number(
 const POSTMARKET_PICKS_CACHE_PREFIX = "stock:postmarket:recommend:v8:";
 const DAILY_QUOTES_CACHE_PREFIX = "stock:dailyquotes:v2:";
 const DAILY_QUOTES_CACHE_TTL_SECONDS = Number(
-  process.env.DAILY_QUOTES_CACHE_TTL_SECONDS || 60 * 60 * 24 * 3
+  process.env.DAILY_QUOTES_CACHE_TTL_SECONDS || 60 * 60 * 24 * 60
 );
 const POSTMARKET_SCAN_TTL_SECONDS = Number(
   process.env.POSTMARKET_SCAN_TTL_SECONDS || 60 * 60 * 20
@@ -7216,15 +7040,12 @@ async function fetchTwseDailyQuotesByDate(date) {
   const url = `https://www.twse.com.tw/exchangeReport/MI_INDEX?response=json&date=${formatTwseQueryDate(
     date
   )}&type=ALLBUT0999`;
-  const res = await fetch(url, {
+  const json = await fetchJson(url, {
     headers: {
       "user-agent": "Mozilla/5.0",
       accept: "application/json,text/plain,*/*",
     },
-  });
-  if (!res.ok) return {};
-
-  const json = await res.json();
+  }, STOCK_HISTORY_TIMEOUT_MS);
   if (String(json?.stat || "").toUpperCase() !== "OK") return {};
 
   const quotes = parseTwseDailyQuotes(json, dateKey);
@@ -7233,10 +7054,11 @@ async function fetchTwseDailyQuotesByDate(date) {
       cacheKey,
       JSON.stringify(quotes),
       "EX",
+      dateKey === dateKeyFromDate(getTaipeiCalendarDate(0)) ? 300 :
       Number.isFinite(DAILY_QUOTES_CACHE_TTL_SECONDS) &&
         DAILY_QUOTES_CACHE_TTL_SECONDS > 0
         ? DAILY_QUOTES_CACHE_TTL_SECONDS
-        : 60 * 60 * 24 * 3
+        : 60 * 60 * 24 * 60
     );
   }
   return quotes;
@@ -7257,15 +7079,12 @@ async function fetchTpexDailyQuotesByDate(date) {
   const url = `https://www.tpex.org.tw/www/zh-tw/afterTrading/otc?date=${encodeURIComponent(
     formatTpexQueryDate(date)
   )}&type=EW&response=json`;
-  const res = await fetch(url, {
+  const json = await fetchJson(url, {
     headers: {
       "user-agent": "Mozilla/5.0",
       accept: "application/json,text/plain,*/*",
     },
-  });
-  if (!res.ok) return {};
-
-  const json = await res.json();
+  }, STOCK_HISTORY_TIMEOUT_MS);
   if (String(json?.stat || "").toLowerCase() !== "ok") return {};
 
   const quotes = parseTpexDailyQuotes(json, dateKey);
@@ -7274,25 +7093,33 @@ async function fetchTpexDailyQuotesByDate(date) {
       cacheKey,
       JSON.stringify(quotes),
       "EX",
+      dateKey === dateKeyFromDate(getTaipeiCalendarDate(0)) ? 300 :
       Number.isFinite(DAILY_QUOTES_CACHE_TTL_SECONDS) &&
         DAILY_QUOTES_CACHE_TTL_SECONDS > 0
         ? DAILY_QUOTES_CACHE_TTL_SECONDS
-        : 60 * 60 * 24 * 3
+        : 60 * 60 * 24 * 60
     );
   }
   return quotes;
 }
 
 async function fetchMergedDailyQuotesByDate(date) {
+  return sharedDailyQuotes(dateKeyFromDate(date), () => loadMergedDailyQuotesByDate(date));
+}
+
+async function loadMergedDailyQuotesByDate(date) {
   const dateKey = dateKeyFromDate(date);
-  const [twseQuotes, tpexQuotes] = await Promise.all([
-    fetchTwseDailyQuotesByDate(date),
-    fetchTpexDailyQuotesByDate(date),
+  const results = await Promise.allSettled([
+    fetchTwseDailyQuotesByDate(date), fetchTpexDailyQuotesByDate(date),
   ]);
-  const quotes = {
+  // A partial market day must not be treated as a complete trading snapshot.
+  const failure = results.find(result => result.status === "rejected");
+  if (failure) throw failure.reason;
+  const [twseQuotes, tpexQuotes] = results.map(result => result.value);
+  const quotes = Object.keys(twseQuotes).length && Object.keys(tpexQuotes).length ? {
     ...twseQuotes,
     ...tpexQuotes,
-  };
+  } : {};
 
   return {
     dateKey,
@@ -7302,6 +7129,10 @@ async function fetchMergedDailyQuotesByDate(date) {
 }
 
 async function getRecentTradingDaySnapshots(requiredTradingDays = 21) {
+  return sharedSnapshots(`${taipeiDateKey(Date.now())}:${requiredTradingDays}`, () => loadRecentTradingDaySnapshots(requiredTradingDays));
+}
+
+async function loadRecentTradingDaySnapshots(requiredTradingDays = 21) {
   const snapshots = [];
   const maxLookback =
     Number.isFinite(POSTMARKET_MAX_CALENDAR_LOOKBACK) &&
@@ -8656,6 +8487,7 @@ async function getStockQuote(symbol) {
   const changePercent = Math.abs(changePercentRaw) < 0.005 ? 0 : changePercentRaw;
 
   return {
+    timestamp: meta.regularMarketTime || null,
     price,
     open,
     prevClose,
@@ -8669,6 +8501,7 @@ async function getStockQuoteWithFallback(stock) {
   const realtime = await fetchTwseMisRealtime(stock);
   if (
     realtime &&
+    freshSnapshot(realtime, Date.now(), STOCK_MAX_QUOTE_AGE_SECONDS) &&
     typeof realtime.price === "number" &&
     typeof realtime.previousClose === "number" &&
     realtime.previousClose > 0
@@ -8680,6 +8513,7 @@ async function getStockQuoteWithFallback(stock) {
       Math.abs(changePercentRaw) < 0.005 ? 0 : changePercentRaw;
     return {
       quote: {
+        timestamp: realtime.timestamp,
         price: realtime.price,
         open: realtime.open,
         high: realtime.high,
@@ -8755,6 +8589,7 @@ async function getLatestOfficialDailyQuote(stock) {
 
   return {
     quote: {
+      dateKey: latestSnapshot.dateKey,
       price: latestQuote.close,
       open: latestQuote.open,
       high: latestQuote.high,
@@ -8781,6 +8616,7 @@ function getStockMarketLabelBySymbol(symbol, stock) {
 }
 
 function isTaiwanStockMarketOpen(now = new Date()) {
+  if (STOCK_CLOSED_DATES.has(taipeiDateKey(now.getTime()))) return false;
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Taipei",
     weekday: "short",
@@ -8823,7 +8659,7 @@ function timestampFromTwseMis(row) {
   const t = String(row?.t || "");
   const dateMatch = d.match(/^(\d{4})(\d{2})(\d{2})$/);
   const timeMatch = t.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
-  if (!dateMatch || !timeMatch) return Math.floor(Date.now() / 1000);
+  if (!dateMatch || !timeMatch) return null;
 
   return Math.floor(
     utcMsFromTaipeiParts({
@@ -8832,11 +8668,12 @@ function timestampFromTwseMis(row) {
       day: Number(dateMatch[3]),
       hour: Number(timeMatch[1]),
       minute: Number(timeMatch[2]),
-    }) / 1000
+    }) / 1000 + Number(timeMatch[3] || 0)
   );
 }
 
 function isTaiwanTradingCollectionTime(nowMs = Date.now()) {
+  if (STOCK_CLOSED_DATES.has(taipeiDateKey(nowMs))) return false;
   const parts = taipeiPartsFromUtcMs(nowMs);
   const shifted = new Date(nowMs + TAIPEI_UTC_OFFSET_MINUTES * 60 * 1000);
   const weekday = shifted.getUTCDay();
@@ -8851,6 +8688,10 @@ function getIntradaySnapshotKey(code, dateKey = taipeiDateKey(Date.now())) {
 }
 
 async function fetchTwseMisRealtime(stock) {
+  if (isTaiwanStockMarketOpen() && process.env.FUGLE_API_KEY) {
+    const trade = await fugle(stock, STOCK_MAX_QUOTE_AGE_SECONDS).catch(() => null);
+    if (trade) return trade;
+  }
   const code = normalizeStockCode(stock?.code);
   if (!code) return null;
 
@@ -8941,22 +8782,26 @@ async function collectWatchedStockIntradaySnapshots() {
     STOCK_INTRADAY_COLLECT_LIMIT > 0
       ? STOCK_INTRADAY_COLLECT_LIMIT
       : 20;
-  const watchedStocks = members
-    .slice(0, limit)
-    .map((raw) => {
-      try {
-        return JSON.parse(raw);
-      } catch {
-        return null;
-      }
-    })
-    .filter((stock) => normalizeStockCode(stock?.code));
+  const unique = new Map();
+  for (const raw of members) {
+    try { const stock = JSON.parse(raw); if (normalizeStockCode(stock?.code)) unique.set(stock.code, stock); } catch {}
+  }
+  // Include alerts even if their watchlist registration previously failed.
+  for (const conversationId of await redisSMembers(STOCK_PRICE_ALERT_INDEX_KEY)) {
+    for (const alert of await getStockPriceAlerts(conversationId)) {
+      if (alert.enabled !== false) unique.set(alert.code, alert);
+    }
+  }
+  const stocks = [...unique.values()].sort((a, b) => a.code.localeCompare(b.code));
+  const batch = rotatingBatch(stocks, await redisGet("stock:intraday:cursor:v1"), limit);
+  const watchedStocks = batch.items;
+  await redisSet("stock:intraday:cursor:v1", String(batch.next));
 
   let collected = 0;
 
-  for (const stock of watchedStocks) {
+  await mapLimit(watchedStocks, 4, async (stock) => {
     const snapshot = await fetchTwseMisRealtime(stock);
-    if (!snapshot) continue;
+    if (!freshSnapshot(snapshot, Date.now(), STOCK_MAX_QUOTE_AGE_SECONDS)) return;
 
     const key = getIntradaySnapshotKey(snapshot.code);
     const latestRaw = await redisLRange(key, -1, -1);
@@ -8966,10 +8811,10 @@ async function collectWatchedStockIntradaySnapshots() {
     } catch {
       latest = null;
     }
-    if (latest?.timestamp === snapshot.timestamp) continue;
+    if (latest?.timestamp === snapshot.timestamp) return;
 
     const saved = await redisRPush(key, JSON.stringify(snapshot));
-    if (!saved) continue;
+    if (!saved) return;
 
     const maxPoints =
       Number.isFinite(STOCK_INTRADAY_MAX_POINTS) &&
@@ -8985,9 +8830,9 @@ async function collectWatchedStockIntradaySnapshots() {
         : 60 * 60 * 36
     );
     collected++;
-  }
+  });
 
-  return { watched: watchedStocks.length, collected };
+  return { watched: watchedStocks.length, totalWatched: stocks.length, collected, nextCursor: batch.next };
 }
 
 async function getLatestCollectedIntradaySnapshot(codeOrStock) {
@@ -9005,70 +8850,83 @@ async function getLatestCollectedIntradaySnapshot(codeOrStock) {
   }
 }
 
+async function releaseRedisLock(key, token) {
+  try { return await redisClient.eval(RELEASE_LOCK_SCRIPT, 1, key, token); }
+  catch (err) { markRedisUnavailable(err, "release lock failed"); return 0; }
+}
+
+async function pushLineWithRetryKey(payload, retryKey) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch("https://api.line.me/v2/bot/message/push", {
+      method: "POST",
+      headers: { authorization: `Bearer ${config.channelAccessToken}`, "content-type": "application/json", "X-Line-Retry-Key": retryKey },
+      body: JSON.stringify(payload), signal: controller.signal,
+    });
+    if (response.ok || (response.status === 409 && response.headers.get("x-line-accepted-request-id"))) return;
+    throw new Error(`LINE push HTTP ${response.status}`);
+  } finally { clearTimeout(timer); }
+}
+
+async function removeDeliveredPriceAlert(conversationId, alertId) {
+  // Remove only this ID from the latest list, preserving concurrently added alerts.
+  const script = `
+    local raw = redis.call('GET', KEYS[1])
+    if not raw then return 1 end
+    local keep = {}
+    for _, item in ipairs(cjson.decode(raw)) do
+      if item.id ~= ARGV[1] then table.insert(keep, item) end
+    end
+    if #keep == 0 then
+      redis.call('SET', KEYS[1], '[]')
+    else
+      redis.call('SET', KEYS[1], cjson.encode(keep))
+    end
+    return 1`;
+  // Leave the subscription index intact: pruning it can race with a new alert.
+  await redisClient.eval(script, 1, getStockPriceAlertKey(conversationId), alertId);
+}
+
 async function processStockPriceAlerts() {
   if (!isTaiwanTradingCollectionTime()) {
     return { watched: 0, triggered: 0, failed: 0, skipped: "outside-trading-time" };
   }
-
-  const members = await redisSMembers(STOCK_PRICE_ALERT_INDEX_KEY);
-  let watched = 0;
-  let triggered = 0;
-  let failed = 0;
-
-  for (const conversationId of members) {
-    const alerts = (await getStockPriceAlerts(conversationId)).filter(
-      (item) => item?.enabled !== false
-    );
-    if (!alerts.length) continue;
-    watched += alerts.length;
-
-    const nextAlerts = [];
-    for (const alert of alerts) {
+  const stats = { watched: 0, triggered: 0, failed: 0, stale: 0, locked: 0, needsReview: 0 };
+  for (const conversationId of await redisSMembers(STOCK_PRICE_ALERT_INDEX_KEY)) {
+    for (const alert of await getStockPriceAlerts(conversationId)) {
+      if (alert.enabled === false) continue;
+      stats.watched++;
       try {
+        const key = `stock:alert-delivery:v1:${conversationId}:${alert.id}`;
+        const existing = await redisGet(key);
         const snapshot = await getLatestCollectedIntradaySnapshot(alert.code);
+        // Pending sends replay their original request even if the price has moved.
+        if (!existing && !freshSnapshot(snapshot, Date.now(), STOCK_MAX_QUOTE_AGE_SECONDS)) {
+          stats.stale++; continue;
+        }
         const currentPrice = Number(snapshot?.price ?? snapshot?.close);
-        if (!Number.isFinite(currentPrice) || currentPrice <= 0) {
-          nextAlerts.push(alert);
-          continue;
-        }
-
-        const shouldTrigger =
-          alert.operator === "lte"
-            ? currentPrice <= alert.targetPrice
-            : currentPrice >= alert.targetPrice;
-        if (!shouldTrigger) {
-          nextAlerts.push({
-            ...alert,
-            lastCheckedPrice: currentPrice,
-          });
-          continue;
-        }
-
-        const directionText = formatStockPriceAlertDirection(alert.operator);
-        const icon = alert.operator === "lte" ? "📉" : "📈";
-        await client.pushMessage(
-          alert.targetId,
-          normalizeLineMessage({
-            type: "text",
-            text: `${icon} 到價提醒\n\n${alert.name}（${alert.code}）已到 ${fmtTWPrice(
-              alert.targetPrice
-            )} ${directionText}\n目前價格：${fmtTWPrice(currentPrice)}\n你設定的條件：${formatStockPriceAlertOperator(
-              alert.operator
-            )} ${fmtTWPrice(alert.targetPrice)}`,
-          })
-        );
-        triggered += 1;
-      } catch (err) {
-        console.error("processStockPriceAlerts failed:", alert?.code, err);
-        nextAlerts.push(alert);
-        failed += 1;
-      }
+        if (!existing && (!Number.isFinite(currentPrice) || currentPrice <= 0 ||
+          !(alert.operator === "lte" ? currentPrice <= alert.targetPrice : currentPrice >= alert.targetPrice))) continue;
+        const payload = {
+          to: alert.targetId,
+          messages: [normalizeLineMessage({ type: "text",
+            text: `${alert.operator === "lte" ? "📉" : "📈"} 到價提醒\n\n${alert.name}（${alert.code}）\n觸發價格：${fmtTWPrice(currentPrice)}\n你設定的條件：${formatStockPriceAlertOperator(alert.operator)} ${fmtTWPrice(alert.targetPrice)}\n資料時間：${snapshot?.timestamp ? new Date(snapshot.timestamp * 1000).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", hour12: false }) : "未知"}`,
+          })],
+        };
+        const status = await deliverOnce({ key, payload, get: redisGet, set: redisSet,
+          setNx: redisSetNx, release: releaseRedisLock, send: pushLineWithRetryKey });
+        if (status === "sent") {
+          await removeDeliveredPriceAlert(conversationId, alert.id);
+          // Tombstones outlive retries; expire only after the alert was removed.
+          await redisExpire(key, 60 * 60 * 24 * 30);
+          stats.triggered++;
+        } else if (status === "needs-review") stats.needsReview++;
+        else stats.locked++;
+      } catch (err) { stats.failed++; console.error("price alert failed", err?.message); }
     }
-
-    await saveStockPriceAlerts(conversationId, nextAlerts);
   }
-
-  return { watched, triggered, failed };
+  return stats;
 }
 
 async function getCollectedIntradayHistory(stock) {
@@ -9505,6 +9363,16 @@ async function getStockHistory(symbol, { range, interval, chartType }) {
 }
 
 async function getStockHistoryWithFallback(stock, chartType) {
+  if (chartType === "daily") {
+    const bars = await finmind(stock.code).catch(() => null);
+    if (bars) {
+      const closes = bars.map(b => b.close);
+      const averages = [5,20,60].map(n => movingAverage(closes,n));
+      const points = bars.map((b,i) => ({...b,label:formatStockChartLabel(b.timestamp,"daily","6mo"),
+        ma5:averages[0][i],ma20:averages[1][i],ma60:averages[2][i]}));
+      return {points:takeLastPoints(points,75),symbol:stock.symbol,chartType,displayChartType:"daily",source:"FinMind"};
+    }
+  }
   if (chartType === "intraday") {
     const collected = await getCollectedIntradayHistory(stock);
     if (collected) return collected;
@@ -9835,7 +9703,7 @@ async function replyStockChart(event, stock, chartType) {
   const typeLabel =
     history.fallbackLabel ||
     (resolvedChartType === "intraday" ? "當日分時圖" : "日 K 線圖");
-  const noteText =
+  const noteText = history.source === "FinMind" ? "\n※ FinMind 日成交資料（未還原）" :
     displayChartType === "daily"
       ? "\n※ 日 K 資料通常於收盤後更新，盤中可能停在上一交易日。"
       : displayChartType === "intraday5d"
@@ -9987,8 +9855,9 @@ async function getTodayBibleCard() {
   return raw ? JSON.parse(raw) : null;
 }
 async function generateEncouragement(verseText) {
-  const res = await openai.chat.completions.create({
-    model: "gpt-4o-mini",
+  const res = await createChatCompletion({
+    model: AI_MODELS.content,
+    task: "bible-encouragement",
     messages: [
       {
         role: "system",
@@ -10120,6 +9989,8 @@ async function requestOpenClawChat({
   timeoutMs,
   historyMessages = [],
 }) {
+  const startedAt = Date.now();
+  let usage, error;
   const controller = new AbortController();
   const timer = setTimeout(
     () => controller.abort(),
@@ -10164,11 +10035,13 @@ async function requestOpenClawChat({
       throw new Error(`OpenClaw 回傳不是 JSON: ${(raw || "").slice(0, 200)}`);
     }
 
+    usage = json.usage;
     const text = extractAssistantText(json);
     if (text) return text;
 
     throw new Error("OpenClaw 回傳找不到文字內容");
-  } finally {
+  } catch (err) { error = err; throw err; } finally {
+    console.log("ai_usage", usageRecord({ provider: "openclaw", model, task: "chat", startedAt, usage, error, rates: AI_RATES }));
     clearTimeout(timer);
   }
 }
@@ -10258,8 +10131,9 @@ async function getGeneralAssistantReply(userText, conversationId = null) {
     };
   }
 
-  const reply = await openai.chat.completions.create({
-    model: "gpt-4o-mini",
+  const reply = await createChatCompletion({
+    model: AI_MODELS.fallback,
+    task: "chat",
     messages: [
       { role: "system", content: systemPrompt },
       ...normalizeChatHistory(historyMessages),
@@ -10468,7 +10342,55 @@ app.post("/api/generate-bible-cards", async (req, res) => {
   });
 });
 
-app.get("/api/run-reminders", async (req, res) => {
+const JOB_PATHS = ["run-reminders", "push-watchlist-news", "update-stocks"];
+function trackedJob(name, handler) {
+  return async (req, res) => {
+    if (!isCronAuthorized(req)) return res.status(401).json({ error: "unauthorized" });
+    const token = `${Date.now()}:${Math.random()}`;
+    const lockKey = `jobs:lock:${name}`;
+    const acquired = await redisSetNx(lockKey, token, 300);
+    if (acquired !== true) return res.status(acquired === false ? 409 : 503).json({ ok: false, error: acquired === false ? "already-running" : "redis-unavailable" });
+    const key = `jobs:health:${name}`;
+    let previous = {};
+    try { previous = JSON.parse(await redisGet(key) || "{}"); } catch {}
+    const startedAt = new Date().toISOString();
+    await redisSet(key, JSON.stringify({ ...previous, status: "running", startedAt }));
+    const originalJson = res.json.bind(res);
+    res.json = async (body) => {
+      const ok = res.statusCode < 400 && body?.ok !== false && !body?.failed && !body?.priceAlerts?.failed && !body?.priceAlerts?.needsReview;
+      const endedAt = new Date().toISOString();
+      await redisSet(key, JSON.stringify({ startedAt, endedAt, status: ok ? "ok" : "failed",
+        lastSuccessAt: ok ? endedAt : previous.lastSuccessAt || null,
+        durationMs: Date.now() - Date.parse(startedAt),
+        httpStatus: res.statusCode,
+        // Only operational counts; no conversation IDs, content, or credentials.
+        failed: body?.failed || body?.priceAlerts?.failed || 0,
+        staleQuotes: body?.priceAlerts?.stale || 0,
+        needsReview: body?.priceAlerts?.needsReview || 0,
+        monitoredStocks: body?.stockSnapshots?.totalWatched ?? null,
+        collectedStocks: body?.stockSnapshots?.collected ?? null,
+      }));
+      return originalJson(body);
+    };
+    try { return await handler(req, res); }
+    catch (err) {
+      console.error(`job ${name} failed`, err?.name);
+      if (!res.headersSent) return await res.status(500).json({ ok: false, error: "job-failed" });
+    } finally { await releaseRedisLock(lockKey, token); }
+  };
+}
+
+app.get("/api/debug/jobs", async (req, res) => {
+  if (!isCronAuthorized(req)) return res.status(401).json({ error: "unauthorized" });
+  const jobs = {};
+  for (const name of JOB_PATHS) {
+    try { jobs[name] = JSON.parse(await redisGet(`jobs:health:${name}`) || "null"); }
+    catch { jobs[name] = null; }
+  }
+  return res.json({ ok: true, now: new Date().toISOString(), jobs });
+});
+
+app.get("/api/run-reminders", trackedJob("run-reminders", async (req, res) => {
   if (!isCronAuthorized(req)) {
     return res.status(401).json({ error: "unauthorized" });
   }
@@ -10502,9 +10424,9 @@ app.get("/api/run-reminders", async (req, res) => {
     stockSnapshots,
     priceAlerts,
   });
-});
+}));
 
-app.get("/api/push-watchlist-news", async (req, res) => {
+app.get("/api/push-watchlist-news", trackedJob("push-watchlist-news", async (req, res) => {
   if (!isCronAuthorized(req)) {
     return res.status(401).json({ error: "unauthorized" });
   }
@@ -10520,7 +10442,7 @@ app.get("/api/push-watchlist-news", async (req, res) => {
       error: String(err?.message || err),
     });
   }
-});
+}));
 
 app.post("/webhook", line.middleware(config), async (req, res) => {
   const events = req.body.events || [];
@@ -10582,6 +10504,11 @@ app.post("/webhook", line.middleware(config), async (req, res) => {
       const parsedMessage = stripBotName(rawMessage); // 邏輯用 / GPT 用
       const userId = event.source.userId;
       const conversationId = getConversationId(event);
+      const lucky = await luckyReply(parsedMessage, conversationId, redisClient);
+      if (lucky) {
+        await replyMessageWithFallback(event, { type: "text", text: lucky });
+        continue;
+      }
       const lastWeatherContext = userId
         ? await getLastWeatherContext(userId)
         : null;
@@ -11318,7 +11245,7 @@ app.post("/webhook", line.middleware(config), async (req, res) => {
                 ? "最新價（延遲）"
                 : "收盤";
           const quoteSourceNote = isRealtimeQuote
-            ? "※ 行情來源：TWSE/TPEX 盤中即時快照"
+            ? (result.source === "fugle-realtime" ? "※ 行情來源：富果成交報價" : "※ 行情來源：TWSE/TPEX 盤中即時快照")
             : isOfficialDailyQuote
               ? "※ 行情來源：TWSE/TPEX 官方日資料"
               : "※ 行情來源：Yahoo Finance（延遲報價）";
@@ -11327,6 +11254,7 @@ app.post("/webhook", line.middleware(config), async (req, res) => {
             : null;
           const marketLines = [
             "【行情】",
+            `資料時間：${q.timestamp ? new Date(q.timestamp * 1000).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", hour12: false }) : q.dateKey || "來源未提供"}`,
             `${priceLabel}：${fmtTWPrice(q.price)}`,
             `漲跌：${sign}${fmtTWPrice(q.change)}（${percentSign}${percent}%）`,
             `昨收：${fmtTWPrice(q.prevClose)}`,
@@ -11505,7 +11433,7 @@ ${analysisLines.join("\n")}${analysisLines.length ? "\n\n" : ""}${quoteSourceNot
           timeIntent: directWeatherRequest.timeIntent,
           queryType: directWeatherRequest.queryType,
           rawText: parsedMessage,
-          resolvedLocation: directWeatherRequest.resolvedLocation || last?.resolvedLocation,
+          resolvedLocation: directWeatherRequest.locationText ? directWeatherRequest.resolvedLocation : last?.resolvedLocation,
           lat: directWeatherRequest.locationText ? island?.lat : last?.lat || island?.lat,
           lon: directWeatherRequest.locationText ? island?.lon : last?.lon || island?.lon,
         });
@@ -11515,7 +11443,7 @@ ${analysisLines.join("\n")}${analysisLines.length ? "\n\n" : ""}${quoteSourceNot
           lat: directWeatherRequest.locationText ? island?.lat : last?.lat || island?.lat,
           lon: directWeatherRequest.locationText ? island?.lon : last?.lon || island?.lon,
           resolvedLocation:
-            directWeatherRequest.resolvedLocation || last?.resolvedLocation || null,
+            directWeatherRequest.locationText ? directWeatherRequest.resolvedLocation : last?.resolvedLocation || null,
         });
 
         await replyWeather(event, result);
@@ -11569,8 +11497,10 @@ ${analysisLines.join("\n")}${analysisLines.length ? "\n\n" : ""}${quoteSourceNot
       // ─────────────────────────────────────
       // 5️⃣ GPT WEATHER intent
       // ─────────────────────────────────────
-      const intent = await openai.chat.completions.create({
-        model: "gpt-4o-mini",
+      const intent = /雨|晴|溫|冷|熱|天候|天氣|氣象|風|雪|傘|穿|weather|forecast/i.test(parsedMessage) ? await createChatCompletion({
+        model: AI_MODELS.intent,
+        task: "weather-intent",
+        max_tokens: 100,
         messages: [
           {
             role: "system",
@@ -11579,9 +11509,9 @@ ${analysisLines.join("\n")}${analysisLines.length ? "\n\n" : ""}${quoteSourceNot
           },
           { role: "user", content: parsedMessage },
         ],
-      });
+      }) : null;
 
-      const intentText = intent.choices[0].message.content?.trim() ?? "NO";
+      const intentText = intent?.choices[0].message.content?.trim() ?? "NO";
 
       if (intentText.startsWith("WEATHER")) {
         const [, cityRaw, whenRaw] = intentText.split("|");
@@ -11667,7 +11597,7 @@ app.get("/api/stock-kline.svg", async (req, res) => {
   }
 });
 
-app.get("/api/update-stocks", async (req, res) => {
+app.get("/api/update-stocks", trackedJob("update-stocks", async (req, res) => {
   if (!isCronAuthorized(req)) {
     return res.status(401).json({ error: "unauthorized" });
   }
@@ -12312,7 +12242,7 @@ app.get("/api/update-stocks", async (req, res) => {
       sources: debug,
     },
   });
-});
+}));
 
 app.get("/api/check-earthquake", async (req, res) => {
   if (!isCronAuthorized(req)) {
@@ -12378,6 +12308,10 @@ app.get("/api/check-earthquake", async (req, res) => {
   }
 });
 
+app.get("/api/release-check", (req,res) => {
+  try { return res.json(JSON.parse(fs.readFileSync(path.join(process.cwd(),"release-check.json"),"utf8"))); }
+  catch { return res.sendStatus(404); }
+});
 app.get("/api/health", async (req, res) => {
   let redisReady = false;
   try {
@@ -12393,6 +12327,8 @@ app.get("/api/health", async (req, res) => {
     now: new Date().toISOString(),
     timezone: "Asia/Taipei",
     uptimeSeconds: Math.round(process.uptime()),
+    revision: process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 8),
+    marketData: { fugle: Boolean(process.env.FUGLE_API_KEY), finmind: process.env.FINMIND_ENABLED !== "false" },
     services: {
       redis: {
         configured: Boolean(REDIS_URL),
@@ -12444,7 +12380,7 @@ app.get("/api/debug/weather-source", async (req, res) => {
     ok: true,
     providers: {
       taiwanCurrent: Boolean(CWA_API_KEY) ? "CWA O-A0003-001" : null,
-      taiwanForecast: Boolean(CWA_API_KEY) ? "CWA F-C0032-001" : null,
+      taiwanForecast: Boolean(CWA_API_KEY) ? "CWA F-D0047 / F-C0032-001" : null,
       globalFallback: process.env.WEATHER_API_KEY ? "OpenWeather" : null,
     },
     configured: {
@@ -12534,4 +12470,5 @@ app.get("/api/weather-locations", (req, res) => {
 // Default route
 app.get("/", (req, res) => res.send("Kevin LINE GPT Bot Running"));
 
+export { getWeatherAndOutfit, parseWeatherRequest, pickForecastSlotsByIntent, timestampFromTwseMis, isTaiwanTradingCollectionTime };
 export default app;

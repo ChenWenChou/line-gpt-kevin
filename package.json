@@ -8,5 +8,11 @@
     "express": "4.18.2",
     "ioredis": "^5.8.2",
     "openai": "4.0.0"
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check index.js",
+    "eval:models": "node scripts/evaluate-models.js",
+    "postinstall": "node scripts/release-check.js"
   }
 }
